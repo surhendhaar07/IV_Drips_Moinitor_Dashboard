@@ -23,6 +23,7 @@ export default function HardwareSimulatorPanel({ onClose }) {
   const isDevOffline = currentDev?.status === 'offline';
 
   const [liquidPresent, setLiquidPresent] = useState(currentDev ? currentDev.liquidPresent : true);
+  const [sensorError, setSensorError] = useState(currentDev ? currentDev.sensorStatus === 'SENSOR_ERROR' : false);
   const [batteryLevel, setBatteryLevel] = useState(currentDev ? currentDev.battery : 85);
   const [servoAngle, setServoAngle] = useState(currentDev ? currentDev.servoAngle || 120 : 120);
 
@@ -30,52 +31,79 @@ export default function HardwareSimulatorPanel({ onClose }) {
   useEffect(() => {
     if (currentDev) {
       setLiquidPresent(currentDev.liquidPresent);
+      setSensorError(currentDev.sensorStatus === 'SENSOR_ERROR');
       setBatteryLevel(currentDev.battery);
       setServoAngle(currentDev.flowStatus === 'clamped' ? 90 : 120);
     }
   }, [selectedSimDevice]);
 
   const handleToggleLiquid = (present) => {
+    setSensorError(false);
     setLiquidPresent(present);
     if (present) {
-      setServoAngle(120); // Servo returns to open
+      setServoAngle(120); // Flow open
       simulateHardwareTelemetry(selectedSimDevice, {
         liquidPresent: true,
+        sensorError: false,
         battery: batteryLevel,
         servoClamped: false
       });
-      addToast('Fluid Detected (SensePin HIGH)', `${selectedSimDevice} non-contact sensor detected liquid. Flow open (120°).`, 'success');
+      addToast('Liquid Detected', `${selectedSimDevice} reporting LIQUID_DETECTED.`, 'success');
     } else {
       // Immediate auto-clamp upon fluid depletion
       setServoAngle(90);
       simulateHardwareTelemetry(selectedSimDevice, {
         liquidPresent: false,
+        sensorError: false,
         battery: batteryLevel,
         servoClamped: true
       });
-      addToast('Immediate Safety Auto-Clamp Engaged', `Fluid empty detected on ${selectedSimDevice}. Servo locked at 90° immediately.`, 'critical');
+      addToast('Liquid Not Detected', `${selectedSimDevice} reporting LIQUID_NOT_DETECTED. Alert & safety clamp active.`, 'critical');
     }
   };
 
-  const handleTriggerInstantClamp = () => {
-    setServoAngle(90);
+  const handleTriggerSensorError = () => {
+    setSensorError(true);
+    setLiquidPresent(false);
     simulateHardwareTelemetry(selectedSimDevice, {
       liquidPresent: false,
+      sensorError: true,
+      battery: batteryLevel,
+      servoClamped: false
+    });
+    addToast('Sensor Connection Error', `${selectedSimDevice} reporting SENSOR_ERROR (not treated as empty bag).`, 'warning');
+  };
+
+  const handleSimulateOffline = () => {
+    simulateHardwareTelemetry(selectedSimDevice, {
+      simulateOffline: true
+    });
+    addToast('Device Offline Simulated', `${selectedSimDevice} marked Offline (no false empty alert triggered).`, 'info');
+  };
+
+  const handleTriggerInstantClamp = () => {
+    setSensorError(false);
+    setServoAngle(90);
+    simulateHardwareTelemetry(selectedSimDevice, {
+      liquidPresent,
+      sensorError: false,
       battery: batteryLevel,
       servoClamped: true
     });
-    addToast('Manual Clamp Latched', `${selectedSimDevice} servo commanded to 90°.`, 'warning');
+    addToast('Manual Clamp Latched', `${selectedSimDevice} actuator commanded to CLAMP.`, 'warning');
   };
 
   const handleResetOpen = () => {
+    setSensorError(false);
     setLiquidPresent(true);
     setServoAngle(120);
     simulateHardwareTelemetry(selectedSimDevice, {
       liquidPresent: true,
+      sensorError: false,
       battery: batteryLevel,
       servoClamped: false
     });
-    addToast('System Reset', `${selectedSimDevice} reset to normal flow (120°).`, 'info');
+    addToast('System Reset', `${selectedSimDevice} reset to Liquid Detected & OPEN.`, 'info');
   };
 
   return (
@@ -113,19 +141,33 @@ export default function HardwareSimulatorPanel({ onClose }) {
 
           {/* Liquid Level Sensor (D5 SensePin) */}
           <div className="sim-field">
-            <label className="sim-label">Optical Non-contact Sensor (SensePin D5)</label>
+            <label className="sim-label">Non-contact Sensor State (Pin D5)</label>
             <div className="sim-btn-group">
               <button 
-                className={`btn ${liquidPresent ? 'btn-primary' : 'btn-secondary'}`}
+                className={`btn ${!sensorError && liquidPresent ? 'btn-primary' : 'btn-secondary'}`}
                 onClick={() => handleToggleLiquid(true)}
               >
-                <Droplet size={15} /> Liquid Present (HIGH)
+                <Droplet size={15} /> Liquid Detected
               </button>
               <button 
-                className={`btn ${!liquidPresent ? 'btn-danger' : 'btn-secondary'}`}
+                className={`btn ${!sensorError && !liquidPresent ? 'btn-danger' : 'btn-secondary'}`}
                 onClick={() => handleToggleLiquid(false)}
               >
-                <AlertTriangle size={15} /> Air / Empty (LOW)
+                <AlertTriangle size={15} /> Liquid Not Detected
+              </button>
+            </div>
+            <div className="sim-btn-group" style={{ marginTop: '6px' }}>
+              <button
+                className={`btn btn-sm ${sensorError ? 'btn-primary' : 'btn-secondary'}`}
+                onClick={handleTriggerSensorError}
+              >
+                Sensor Error
+              </button>
+              <button
+                className={`btn btn-sm ${isDevOffline ? 'btn-primary' : 'btn-secondary'}`}
+                onClick={handleSimulateOffline}
+              >
+                Simulate Offline
               </button>
             </div>
           </div>
@@ -146,6 +188,7 @@ export default function HardwareSimulatorPanel({ onClose }) {
                 setBatteryLevel(val);
                 simulateHardwareTelemetry(selectedSimDevice, {
                   liquidPresent,
+                  sensorError,
                   battery: val,
                   servoClamped: servoAngle === 90
                 });
@@ -191,19 +234,19 @@ export default function HardwareSimulatorPanel({ onClose }) {
           <div className="pins-grid mono">
             <div className="pin-item">
               <span className="pin-name">SensePin (D5):</span>
-              <span className={`pin-state ${liquidPresent ? 'high' : 'low'}`}>
-                {liquidPresent ? 'HIGH (1)' : 'LOW (0)'}
+              <span className={`pin-state ${sensorError ? 'low' : (liquidPresent ? 'high' : 'low')}`}>
+                {sensorError ? 'PENDING / ERR' : (liquidPresent ? 'DETECTED' : 'NOT DETECTED')}
               </span>
             </div>
             <div className="pin-item">
               <span className="pin-name">BuzzerPin (D6):</span>
-              <span className={`pin-state ${!liquidPresent ? 'pulsing' : 'low'}`}>
-                {!liquidPresent ? 'BEEPING' : 'OFF'}
+              <span className={`pin-state ${!sensorError && !liquidPresent ? 'pulsing' : 'low'}`}>
+                {!sensorError && !liquidPresent ? 'BEEPING' : 'OFF'}
               </span>
             </div>
             <div className="pin-item">
-              <span className="pin-name">ServoPin (D4):</span>
-              <span className="pin-state high">{isDevOffline ? "OFFLINE" : `${servoAngle}°`}</span>
+              <span className="pin-name">Actuator:</span>
+              <span className="pin-state high">{isDevOffline ? "OFFLINE" : (servoAngle === 90 ? "CLAMPED" : "OPEN")}</span>
             </div>
           </div>
         </div>
@@ -214,21 +257,26 @@ export default function HardwareSimulatorPanel({ onClose }) {
           <div className="oled-screen-bezel">
             <div className="oled-display mono">
               <div className="oled-top-row">
-                <span>Battery: {batteryLevel}%</span>
+                <span>Bat:{batteryLevel}%</span>
                 <span>
-                  {isDevOffline ? "OFFLINE" : (servoAngle === 90 ? "CLAMPED" : "OPEN")}
+                  {isDevOffline ? "OFFLINE" : (servoAngle === 90 ? "CLAMPED" : "ONLINE")}
                 </span>
               </div>
               <div className="oled-body-text">
-                {liquidPresent ? (
+                {sensorError ? (
                   <>
-                    <div className="oled-large">IV Fluid</div>
+                    <div className="oled-large alert">Sensor</div>
+                    <div className="oled-large alert">Error/Pend</div>
+                  </>
+                ) : liquidPresent ? (
+                  <>
+                    <div className="oled-large">Liquid</div>
                     <div className="oled-large">Detected</div>
                   </>
                 ) : (
                   <>
                     <div className="oled-large alert">No Liquid</div>
-                    <div className="oled-large alert">Available</div>
+                    <div className="oled-large alert">Detected</div>
                   </>
                 )}
               </div>

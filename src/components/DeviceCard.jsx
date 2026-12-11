@@ -23,14 +23,20 @@ export default function DeviceCard({ device }) {
     setAssigningDevice, 
     deleteDevice, 
     currentUser,
+    firebaseConnected,
     addToast 
   } = useIV();
   const [menuOpen, setMenuOpen] = useState(false);
 
-  const isCritical = device.status === 'empty' || !device.liquidPresent;
-  const isLow = device.status === 'low' || device.battery < 20;
   const isOffline = device.status === 'offline';
+  const isSensorError = !isOffline && (device.status === 'sensor_error' || device.sensorStatus === 'SENSOR_ERROR');
+  const isCritical = !isOffline && !isSensorError && (device.status === 'empty' || device.sensorStatus === 'LIQUID_NOT_DETECTED');
+  const isLiquidDetected = !isOffline && !isSensorError && !isCritical;
+  const isLow = !isOffline && !isSensorError && (device.status === 'low' || device.battery < 20);
   const isClamped = device.flowStatus === 'clamped';
+  const isCloudError = !firebaseConnected || device.cloudSyncStatus === 'Cloud Sync Error';
+  const connectivityLabel = device.connectivityStatus || (isOffline ? 'Offline' : 'Online');
+  const isReconnected = !isOffline && connectivityLabel === 'Reconnected';
 
   // Battery circular arc calculation (80x80 SVG gauge)
   const radius = 32;
@@ -87,14 +93,14 @@ export default function DeviceCard({ device }) {
 
   return (
     <div 
-      className={`device-card ${isCritical ? 'critical' : ''} ${isLow ? 'low-warn' : ''} ${isOffline ? 'offline' : ''}`}
+      className={`device-card ${isCritical ? 'critical' : ''} ${isSensorError ? 'sensor-err' : ''} ${isLow ? 'low-warn' : ''} ${isOffline ? 'offline' : ''}`}
       onClick={handleCardClick}
     >
       {/* Card Header */}
       <div className="card-header">
         <div className="card-title-group">
-          <div className={`device-icon-pill ${isCritical ? 'alert' : ''}`}>
-            {isCritical ? (
+          <div className={`device-icon-pill ${isCritical ? 'alert' : (isSensorError ? 'warn' : '')}`}>
+            {isCritical || isSensorError ? (
               <AlertTriangle size={15} className="alert-icon-svg" />
             ) : (
               <Droplet size={15} className="droplet-icon-svg" />
@@ -106,7 +112,17 @@ export default function DeviceCard({ device }) {
               <h3 className="device-id-heading">{device.id}</h3>
               {isCritical && (
                 <span className="badge badge-empty card-empty-tag">
-                  EMPTY
+                  NO LIQUID
+                </span>
+              )}
+              {isSensorError && (
+                <span className="badge badge-sensor-err card-empty-tag">
+                  SENSOR ERR
+                </span>
+              )}
+              {isCloudError && (
+                <span className="badge badge-cloud-err card-empty-tag">
+                  SYNC ERR
                 </span>
               )}
             </div>
@@ -144,7 +160,7 @@ export default function DeviceCard({ device }) {
                 style={isOffline ? { opacity: 0.6, cursor: 'not-allowed' } : {}}
               >
                 {isClamped ? <Unlock size={14} /> : <Lock size={14} />}
-                {isOffline ? "Servo Clamp (Offline)" : (isClamped ? 'Unclamp Valve' : 'Emergency Clamp')}
+                {isOffline ? "Actuator (Offline)" : (isClamped ? 'Unclamp Valve' : 'Emergency Clamp')}
               </button>
               <button className="menu-item" onClick={(e) => handleAction('assign', e)}>
                 <UserPlus size={14} /> Assign / Transfer
@@ -164,24 +180,36 @@ export default function DeviceCard({ device }) {
         </div>
       </div>
 
-      {/* Card Vitals: Left = Fluid Availability, Right = Battery Percentage */}
+      {/* Card Vitals: Left = IV Liquid Status, Right = Battery Percentage */}
       <div className="card-vitals-row">
-        {/* Left: Fluid Availability (replaces old battery position) */}
+        {/* Left: IV Liquid Status (3-state: Liquid Detected, Liquid Not Detected, Sensor Connection Error / Offline) */}
         <div className="vital-col-widget">
-          <div className={`fluid-sensor-circle ${device.liquidPresent ? 'detected' : 'dry'}`}>
-            {device.liquidPresent ? (
+          <div className={`fluid-sensor-circle ${
+            isOffline ? 'offline-neutral' : (isSensorError ? 'sensor-err' : (isLiquidDetected ? 'detected' : 'dry'))
+          }`}>
+            {isOffline || isSensorError ? (
+              <AlertTriangle size={26} className="text-muted" strokeWidth={2.2} />
+            ) : isLiquidDetected ? (
               <Droplet size={28} className="fluid-pulse-svg text-primary" strokeWidth={2.4} />
             ) : (
               <AlertTriangle size={28} className="alert-pulse-svg text-danger" strokeWidth={2.4} />
             )}
-            <span className={`fluid-avail-status-tag ${device.liquidPresent ? 'status-present' : 'status-empty'}`}>
-              {device.liquidPresent ? 'PRESENT' : 'EMPTY'}
+            <span className={`fluid-avail-status-tag ${
+              isOffline ? 'status-offline' : (isSensorError ? 'status-err' : (isLiquidDetected ? 'status-present' : 'status-empty'))
+            }`}>
+              {isOffline ? 'OFFLINE' : (isSensorError ? 'ERROR' : (isLiquidDetected ? 'DETECTED' : 'EMPTY'))}
             </span>
           </div>
-          <span className="vital-col-caption">Fluid Availability</span>
+          <span className="vital-col-caption">
+            {isOffline
+              ? 'Device Offline'
+              : (isSensorError
+                  ? 'Sensor Connection Error'
+                  : (isLiquidDetected ? 'Liquid Detected' : 'Liquid Not Detected'))}
+          </span>
         </div>
 
-        {/* Right: Battery Percentage (replaces WiFi signal range) */}
+        {/* Right: Battery Percentage */}
         <div className="vital-col-widget">
           <div className="battery-gauge-wrapper">
             <svg className="battery-svg" width="80" height="80" viewBox="0 0 80 80">
@@ -209,16 +237,19 @@ export default function DeviceCard({ device }) {
               <span className="gauge-value mono">{device.battery}%</span>
             </div>
           </div>
-          <span className="vital-col-caption">Battery</span>
+          <span className="vital-col-caption">Battery (2S Pack)</span>
         </div>
       </div>
 
-      {/* Card Bottom Meta: Room & Bed, Flow Status, Live */}
+      {/* Card Bottom Meta: Room & Bed, Flow Status, Connectivity & Sync */}
       <div className="card-footer-meta">
         <div className="footer-meta-item">
           <span className="meta-label">Room & Bed</span>
           <span className="meta-value bold mono">
             {device.room || '301'} <span className="meta-bed-sub">• Bed {device.bed || '01'}</span>
+          </span>
+          <span className="meta-sub-time mono">
+            {device.lastSeen ? `Upd: ${new Date(device.lastSeen).toLocaleTimeString()}` : 'No signal yet'}
           </span>
         </div>
 
@@ -233,13 +264,16 @@ export default function DeviceCard({ device }) {
         </div>
 
         <div className="footer-meta-item">
-          <span className="meta-label">Connection</span>
+          <span className="meta-label">Connectivity</span>
           <div className="connection-pill">
-            <span className={`pulse-dot ${isOffline ? 'offline' : (isCritical ? 'empty' : 'normal')}`}></span>
+            <span className={`pulse-dot ${isOffline ? 'offline' : (isReconnected ? 'reconnected' : (isCritical ? 'empty' : 'normal'))}`}></span>
             <span className="connection-text mono">
-              {isOffline ? 'Offline' : 'Live'}
+              {connectivityLabel}
             </span>
           </div>
+          <span className={`meta-sub-time mono ${isCloudError ? 'text-danger' : ''}`}>
+            {isCloudError ? 'Cloud Sync Error' : 'Firebase Synced'}
+          </span>
         </div>
       </div>
 
@@ -436,8 +470,36 @@ export default function DeviceCard({ device }) {
           animation: pulseCritical 1.2s infinite ease-in-out;
         }
 
+        .fluid-sensor-circle.sensor-err {
+          background-color: rgba(245, 158, 11, 0.12);
+          border: 2.5px dashed #f59e0b;
+        }
+
+        .fluid-sensor-circle.offline-neutral {
+          background-color: var(--bg-secondary);
+          border: 2px solid var(--border-medium);
+          opacity: 0.78;
+        }
+
+        .device-icon-pill.warn {
+          background-color: rgba(245, 158, 11, 0.16);
+          color: #d97706;
+        }
+
+        .badge-sensor-err {
+          background-color: rgba(245, 158, 11, 0.16);
+          color: #d97706;
+          border: 1px solid rgba(245, 158, 11, 0.4);
+        }
+
+        .badge-cloud-err {
+          background-color: rgba(100, 116, 139, 0.18);
+          color: #64748b;
+          border: 1px solid rgba(100, 116, 139, 0.35);
+        }
+
         .fluid-avail-status-tag {
-          font-size: 0.6875rem;
+          font-size: 0.65rem;
           font-weight: 800;
           letter-spacing: 0.05em;
           text-transform: uppercase;
@@ -450,6 +512,14 @@ export default function DeviceCard({ device }) {
 
         .fluid-avail-status-tag.status-empty {
           color: #dc2626;
+        }
+
+        .fluid-avail-status-tag.status-err {
+          color: #d97706;
+        }
+
+        .fluid-avail-status-tag.status-offline {
+          color: var(--text-muted);
         }
 
         .vital-col-caption {
@@ -567,6 +637,17 @@ export default function DeviceCard({ device }) {
           font-size: 0.8125rem;
           font-weight: 700;
           color: var(--text-secondary);
+        }
+
+        .meta-sub-time {
+          font-size: 0.65rem;
+          color: var(--text-muted);
+          margin-top: 2px;
+        }
+
+        .pulse-dot.reconnected {
+          background-color: #0284c7;
+          box-shadow: 0 0 0 3px rgba(2, 132, 199, 0.22);
         }
       `}</style>
     </div>

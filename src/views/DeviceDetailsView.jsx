@@ -26,17 +26,20 @@ import { useIV } from '../context/IVContext';
 export default function DeviceDetailsView({ deviceId, onBack }) {
   const { 
     devices, 
+    selectedDevice,
     alerts, 
-    acknowledgeAlert, 
+    acknowledgeAlert,
+    acknowledgeDeviceAlarm,
     toggleClamp, 
     setAssigningDevice, 
     setEditingDevice,
     updateDevice,
     addToast,
+    firebaseConnected,
     currentUser 
   } = useIV();
 
-  const device = devices.find(d => d.id === deviceId);
+  const device = selectedDevice || devices.find(d => d.id === deviceId);
 
   if (!device) {
     return (
@@ -49,9 +52,13 @@ export default function DeviceDetailsView({ deviceId, onBack }) {
     );
   }
 
-  const isCritical = device.status === 'empty' || !device.liquidPresent;
-  const isClamped = device.flowStatus === 'clamped';
   const isOffline = device.status === 'offline';
+  const isSensorError = !isOffline && (device.status === 'sensor_error' || device.sensorStatus === 'SENSOR_ERROR');
+  const isCritical = !isOffline && !isSensorError && (device.status === 'empty' || device.sensorStatus === 'LIQUID_NOT_DETECTED');
+  const isLiquidDetected = !isOffline && !isSensorError && !isCritical;
+  const isClamped = device.flowStatus === 'clamped';
+  const isCloudError = !firebaseConnected || device.cloudSyncStatus === 'Cloud Sync Error';
+  const connectivityLabel = device.connectivityStatus || (isOffline ? 'Offline' : 'Online');
 
   // Battery gauge calculation
   const radius = 38;
@@ -64,10 +71,13 @@ export default function DeviceDetailsView({ deviceId, onBack }) {
 
   const flowRate = device.patient?.flowRate || 75;
 
+  const deviceAlerts = alerts.filter(a => a.deviceId === device.id);
+
   const handleAcknowledgeAlarm = () => {
-    const unacked = alerts.filter(a => a.deviceId === device.id && !a.acknowledged);
-    unacked.forEach(a => acknowledgeAlert(a.id));
-    if (unacked.length === 0) {
+    const unacked = deviceAlerts.filter(a => !a.acknowledged);
+    if (unacked.length > 0 || isCritical) {
+      acknowledgeDeviceAlarm(device.id);
+    } else {
       addToast('No Active Alarm', 'Device is operating without unacknowledged alerts.', 'info');
     }
   };
@@ -107,9 +117,12 @@ export default function DeviceDetailsView({ deviceId, onBack }) {
         </button>
 
         <div className="header-meta-group">
-          <span className={`status-pill-large ${isOffline ? 'offline' : (isCritical ? 'critical' : 'online')}`}>
+          <span className={`status-pill-large ${isOffline ? 'offline' : (isSensorError ? 'sensor-err' : (isCritical ? 'critical' : 'online'))}`}>
             <span className={`pulse-dot ${isOffline ? 'offline' : (isCritical ? 'empty' : 'normal')}`}></span>
-            {isOffline ? 'Offline' : (isCritical ? 'Line Empty' : 'Online')}
+            {connectivityLabel}
+          </span>
+          <span className={`status-pill-large ${isCloudError ? 'critical' : 'online'}`}>
+            {isCloudError ? 'Cloud Sync Error' : 'Firebase Synced'}
           </span>
 
           <button 
@@ -206,16 +219,28 @@ export default function DeviceDetailsView({ deviceId, onBack }) {
               </div>
             </div>
 
-            {/* Fluid Presence Status Box (Big Letters Centered with Color Indication) */}
-            <div className={`fluid-status-display-box ${device.liquidPresent ? 'status-fluid-present' : 'status-fluid-empty'}`}>
+            {/* Fluid Presence Status Box (3-State: Liquid Detected, Liquid Not Detected, Sensor Error / Offline) */}
+            <div className={`fluid-status-display-box ${
+              isOffline
+                ? 'status-fluid-offline'
+                : (isSensorError
+                    ? 'status-fluid-error'
+                    : (isLiquidDetected ? 'status-fluid-present' : 'status-fluid-empty'))
+            }`}>
               <div className="fluid-status-inner">
-                {device.liquidPresent ? (
+                {isOffline || isSensorError ? (
+                  <AlertTriangle size={34} className="fluid-status-icon" strokeWidth={2.4} />
+                ) : isLiquidDetected ? (
                   <Droplet size={34} className="fluid-status-icon" strokeWidth={2.5} />
                 ) : (
                   <AlertTriangle size={34} className="fluid-status-icon" strokeWidth={2.5} />
                 )}
                 <span className="fluid-status-text">
-                  {device.liquidPresent ? 'FLUID IS PRESENT' : 'FLUID IS NOT PRESENT'}
+                  {isOffline
+                    ? 'DEVICE OFFLINE — SENSOR UNREACHABLE'
+                    : (isSensorError
+                        ? 'SENSOR CONNECTION ERROR'
+                        : (isLiquidDetected ? 'LIQUID DETECTED' : 'LIQUID NOT DETECTED'))}
                 </span>
               </div>
             </div>
@@ -364,7 +389,7 @@ export default function DeviceDetailsView({ deviceId, onBack }) {
             <div className="card-top-bar">
               <h3 className="section-card-title">Device Vitals</h3>
               <span className="vitals-updated-text mono">
-                Last Seen: {new Date(device.lastSeen).toLocaleTimeString()}
+                Last Updated: {device.lastSeen ? new Date(device.lastSeen).toLocaleTimeString() : 'Never (Offline)'}
               </span>
             </div>
 
@@ -399,36 +424,36 @@ export default function DeviceDetailsView({ deviceId, onBack }) {
                     <span className="gauge-value mono">{device.battery}%</span>
                   </div>
                 </div>
-                <span className="vital-desc mono">TP4056 Normal</span>
+                <span className="vital-desc mono">2S Pack (BMS Protected)</span>
               </div>
 
               {/* Animated Signal (WiFi) */}
               <div className="vital-mini-card">
-                <span className="vital-label">WiFi Signal</span>
+                <span className="vital-label">Connectivity</span>
                 <div className="vital-icon-center">
                   <div className="signal-bars-large">
-                    <div className={`bar-lg b1 ${device.signal >= 1 ? 'active' : ''}`}></div>
-                    <div className={`bar-lg b2 ${device.signal >= 2 ? 'active' : ''}`}></div>
-                    <div className={`bar-lg b3 ${device.signal >= 3 ? 'active' : ''}`}></div>
-                    <div className={`bar-lg b4 ${device.signal >= 4 ? 'active' : ''}`}></div>
+                    <div className={`bar-lg b1 ${!isOffline && device.signal >= 1 ? 'active' : ''}`}></div>
+                    <div className={`bar-lg b2 ${!isOffline && device.signal >= 2 ? 'active' : ''}`}></div>
+                    <div className={`bar-lg b3 ${!isOffline && device.signal >= 3 ? 'active' : ''}`}></div>
+                    <div className={`bar-lg b4 ${!isOffline && device.signal >= 4 ? 'active' : ''}`}></div>
                   </div>
                 </div>
-                <span className="vital-metric mono">{device.signal}/4</span>
-                <span className="vital-desc mono">{device.wifiDbm || -62} dBm</span>
+                <span className="vital-metric mono">{connectivityLabel}</span>
+                <span className="vital-desc mono">{isCloudError ? 'Cloud Sync Error' : 'Firebase Synced'}</span>
               </div>
 
               {/* Animated Signal (Liquid Sensor) */}
               <div className="vital-mini-card">
                 <span className="vital-label">Liquid Sensor</span>
                 <div className="vital-icon-center">
-                  <div className={`sensor-visual-pill ${device.liquidPresent ? 'detected' : 'dry'}`}>
-                    <Droplet size={26} className={device.liquidPresent ? 'text-primary' : 'text-danger'} />
+                  <div className={`sensor-visual-pill ${isOffline || isSensorError ? 'dry' : (isLiquidDetected ? 'detected' : 'dry')}`}>
+                    <Droplet size={26} className={isOffline || isSensorError ? 'text-muted' : (isLiquidDetected ? 'text-primary' : 'text-danger')} />
                   </div>
                 </div>
                 <span className="vital-metric mono">
-                  {device.liquidPresent ? 'Liquid OK' : 'Air / Empty'}
+                  {isOffline ? 'Device Offline' : (isSensorError ? 'Sensor Error' : (isLiquidDetected ? 'Liquid Detected' : 'Liquid Not Detected'))}
                 </span>
-                <span className="vital-desc mono">Pin D5 XKC-Y25</span>
+                <span className="vital-desc mono">Pin D5 ({device.sensorVoltageState || 'PENDING'})</span>
               </div>
 
               {/* Animated Flow Status */}
@@ -438,16 +463,16 @@ export default function DeviceDetailsView({ deviceId, onBack }) {
                   <div className="drip-chamber">
                     <div 
                       className="drip-fluid"
-                      style={{ height: isOffline ? '0%' : (device.liquidPresent ? '50%' : '5%') }}
+                      style={{ height: isOffline || isSensorError ? '0%' : (isLiquidDetected ? '50%' : '5%') }}
                     ></div>
-                    {!isOffline && device.liquidPresent && !isClamped && <div className="drip-drop"></div>}
+                    {!isOffline && !isSensorError && isLiquidDetected && !isClamped && <div className="drip-drop"></div>}
                   </div>
                 </div>
                 <span className={`vital-metric ${isOffline ? 'text-offline' : (isClamped ? 'text-clamped' : 'text-open')}`}>
                   {isOffline ? 'Offline' : (isClamped ? 'Clamped' : 'Open')}
                 </span>
                 <span className="vital-desc mono">
-                  {isOffline ? "Servo: Can't be controlled" : `Servo: ${device.servoAngle || (isClamped ? 90 : 120)}°`}
+                  {isOffline ? "Actuator: Offline" : `Actuator: ${isClamped ? 'Clamped' : 'Open'}`}
                 </span>
               </div>
             </div>
@@ -473,54 +498,51 @@ export default function DeviceDetailsView({ deviceId, onBack }) {
               </div>
             </div>
 
-            {/* Feed list */}
+            {/* Feed list driven by real state & Firebase alerts */}
             <div className="timeline-feed">
               <div className="timeline-item">
-                <div className="timeline-icon red">
-                  <AlertTriangle size={14} />
+                <div className={`timeline-icon ${isCritical ? 'red' : (isSensorError || isOffline ? 'amber' : 'blue')}`}>
+                  {isCritical || isSensorError || isOffline ? <AlertTriangle size={14} /> : <Activity size={14} />}
                 </div>
                 <div className="timeline-content">
                   <div className="timeline-item-title">
-                    {isCritical ? "CRITICAL: LINE EMPTY LINE Alarm" : "Acknowledge Alarm feed log"}
+                    {isOffline
+                      ? `${connectivityLabel}: Waiting for ESP8266 Heartbeat`
+                      : (isSensorError
+                          ? 'Sensor Connection Error / Interface Verification Pending'
+                          : (isCritical ? 'CRITICAL: Liquid Not Detected' : 'Liquid Detected — Monitoring Active'))}
                   </div>
                   <div className="timeline-item-desc">
-                    {isCritical 
-                      ? "Non-contact liquid sensor D5 pin reading LOW (air detected in drip chamber). Buzzer pulsing."
-                      : "Drip fluid level steady. Optical sensor detecting regular flow."}
+                    {isOffline
+                      ? 'Device is disconnected or timed out (>20s). Local monitoring on NodeMCU continues independently if powered.'
+                      : (isSensorError
+                          ? `Sensor state reported as ${device.sensorStatus || 'SENSOR_ERROR'} (${device.sensorVoltageState || 'INTERFACE_PENDING'}). Verify 3.3V sensor interface before enabling digital detection.`
+                          : (isCritical
+                              ? 'Non-contact liquid sensor reported no liquid at sensor position. Local buzzer & cloud alerts triggered.'
+                              : 'Non-contact sensor confirms liquid is detected at the sensor position.'))}
                   </div>
-                  <span className="timeline-time mono">Just now</span>
+                  <span className="timeline-time mono">
+                    {device.lastSeen ? new Date(device.lastSeen).toLocaleTimeString() : 'Offline'}
+                  </span>
                 </div>
               </div>
 
-              <div className="timeline-item">
-                <div className="timeline-icon amber">
-                  <AlertTriangle size={14} />
-                </div>
-                <div className="timeline-content">
-                  <div className="timeline-item-title">
-                    Acknowledge Alarm LINE EMPTY LINE Alarm
+              {deviceAlerts.slice(0, 4).map(a => (
+                <div key={a.id} className="timeline-item">
+                  <div className={`timeline-icon ${a.acknowledged ? 'blue' : 'red'}`}>
+                    <AlertTriangle size={14} />
                   </div>
-                  <div className="timeline-item-desc">
-                    Immediate safety clamp engaged (servo locked at 90° upon fluid depletion).
+                  <div className="timeline-content">
+                    <div className="timeline-item-title">
+                      {a.title || `LINE EMPTY: ${device.id}`} {a.acknowledged ? '(Acknowledged)' : ''}
+                    </div>
+                    <div className="timeline-item-desc">{a.message}</div>
+                    <span className="timeline-time mono">
+                      {a.timestamp ? new Date(a.timestamp).toLocaleTimeString() : 'Recent'}
+                    </span>
                   </div>
-                  <span className="timeline-time mono">15 mins ago</span>
                 </div>
-              </div>
-
-              <div className="timeline-item">
-                <div className="timeline-icon blue">
-                  <Activity size={14} />
-                </div>
-                <div className="timeline-content">
-                  <div className="timeline-item-title">
-                    Maintenance History
-                  </div>
-                  <div className="timeline-item-desc">
-                    ESP8266 connected to WiFi 'Susn'. Blynk & Firebase RTDB synchronized.
-                  </div>
-                  <span className="timeline-time mono">1 day ago</span>
-                </div>
-              </div>
+              ))}
             </div>
           </div>
         </div>
@@ -573,6 +595,12 @@ export default function DeviceDetailsView({ deviceId, onBack }) {
           background-color: var(--status-offline-bg);
           color: var(--status-offline);
           border: 1px solid var(--status-offline-border);
+        }
+
+        .status-pill-large.sensor-err {
+          background-color: rgba(245, 158, 11, 0.14);
+          color: #d97706;
+          border: 1px solid rgba(245, 158, 11, 0.4);
         }
 
         .details-title-row {
@@ -686,6 +714,26 @@ export default function DeviceDetailsView({ deviceId, onBack }) {
           border: 2px solid #ef4444;
           box-shadow: 0 4px 22px rgba(239, 68, 68, 0.22);
           animation: fluidAlertPulse 1.8s infinite ease-in-out;
+        }
+
+        .fluid-status-display-box.status-fluid-error {
+          background-color: rgba(245, 158, 11, 0.12);
+          border: 2px dashed #f59e0b;
+        }
+
+        .fluid-status-display-box.status-fluid-offline {
+          background-color: var(--bg-secondary);
+          border: 2px solid var(--border-medium);
+        }
+
+        .status-fluid-error .fluid-status-icon,
+        .status-fluid-error .fluid-status-text {
+          color: #d97706;
+        }
+
+        .status-fluid-offline .fluid-status-icon,
+        .status-fluid-offline .fluid-status-text {
+          color: var(--text-muted);
         }
 
         @keyframes fluidAlertPulse {

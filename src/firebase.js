@@ -56,6 +56,33 @@ try {
 
 export { app, database, auth };
 
+// Realtime Database connection state listener (.info/connected)
+export function listenToFirebaseConnection(onStatusChange) {
+  if (!database) {
+    if (onStatusChange) onStatusChange(false);
+    return () => {};
+  }
+  try {
+    const connectedRef = ref(database, '.info/connected');
+    const unsubscribe = onValue(
+      connectedRef,
+      (snapshot) => {
+        const connected = Boolean(snapshot.val());
+        if (onStatusChange) onStatusChange(connected);
+      },
+      (error) => {
+        console.warn("RTDB connection listener error:", error.message);
+        if (onStatusChange) onStatusChange(false);
+      }
+    );
+    return unsubscribe;
+  } catch (e) {
+    console.warn("Firebase connection listener exception:", e);
+    if (onStatusChange) onStatusChange(false);
+    return () => {};
+  }
+}
+
 // Realtime Database listeners
 export function listenToFirebaseDevices(onData, onError) {
   if (!database) return () => {};

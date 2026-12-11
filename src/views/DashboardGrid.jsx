@@ -26,6 +26,7 @@ export default function DashboardGrid() {
     searchQuery,
     setSearchQuery,
     exportData,
+    firebaseConnected,
     currentUser 
   } = useIV();
 
@@ -33,9 +34,10 @@ export default function DashboardGrid() {
 
   const filterTabs = [
     { id: 'all', label: 'All Devices', count: stats.total },
-    { id: 'normal', label: 'Normal', count: stats.normal, dot: 'normal' },
-    { id: 'low', label: 'Low', count: stats.low, dot: 'low' },
-    { id: 'empty', label: 'Line Empty', count: stats.empty, dot: 'empty' },
+    { id: 'normal', label: 'Liquid Detected', count: stats.normal, dot: 'normal' },
+    { id: 'low', label: 'Low Battery', count: stats.low, dot: 'low' },
+    { id: 'empty', label: 'Liquid Not Detected', count: stats.empty, dot: 'empty' },
+    { id: 'sensor_error', label: 'Sensor Error', count: stats.sensorError || 0, dot: 'low' },
     { id: 'clamped', label: 'Clamped', count: stats.clamped },
     { id: 'offline', label: 'Offline', count: stats.offline, dot: 'offline' },
   ];
@@ -120,8 +122,10 @@ export default function DashboardGrid() {
 
         {/* Real-time sync badge */}
         <div className="sync-badge-capsule">
-          <Radio size={14} className="text-success animate-pulse" />
-          <span className="sync-text mono">Realtime Stream Active</span>
+          <Radio size={14} className={firebaseConnected ? "text-success animate-pulse" : "text-danger"} />
+          <span className={`sync-text mono ${firebaseConnected ? '' : 'text-danger'}`}>
+            {firebaseConnected ? 'Firebase Online • Stream Active' : 'Cloud Sync Error'}
+          </span>
         </div>
       </div>
 

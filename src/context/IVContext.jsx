@@ -2,6 +2,7 @@ import React, { createContext, useContext, useState, useEffect, useMemo, useCall
 import { 
   listenToFirebaseDevices, 
   listenToFirebaseAlerts, 
+  listenToFirebaseConnection,
   pushDeviceUpdate, 
   pushAlert, 
   updateFirebaseAlert,
@@ -173,7 +174,14 @@ export function IVProvider({ children }) {
   // Combine real devices with simulated devices when in Demo Mode
   const allDevices = useMemo(() => {
     if (isDemoMode && demoDevices.length > 0) {
-      return [...demoDevices, ...devices];
+      const normalizedDemo = demoDevices.map(d => ({
+        ...d,
+        sensorStatus: d.sensorStatus || (d.liquidPresent ? 'LIQUID_DETECTED' : 'LIQUID_NOT_DETECTED'),
+        connectivityStatus: d.connectivityStatus || (d.status === 'offline' ? 'Offline' : 'Online'),
+        cloudSyncStatus: d.cloudSyncStatus || 'Online',
+        lastUpdated: d.lastSeen
+      }));
+      return [...normalizedDemo, ...devices];
     }
     return devices;
   }, [devices, demoDevices, isDemoMode]);
@@ -232,14 +240,15 @@ export function IVProvider({ children }) {
 
   // Check for critical unacknowledged alerts to sound alarm:
   // For nurses, alarm sounds ONLY for their assigned patients!
-  // Sounds when any unacknowledged critical alert exists OR when any assigned patient's line is empty/clamped
+  // Sounds ONLY when device is online AND confirmed LIQUID_NOT_DETECTED (never for offline or SENSOR_ERROR!)
   const unacknowledgedCritical = useMemo(() => {
     const hasUnackAlert = visibleAlerts.some(
       a => !a.acknowledged && (a.severity === 'critical' || a.type === 'empty')
     );
     const hasEmptyBed = visibleDevices.some(
-      d => d.status !== 'offline' && 
-           (d.status === 'empty' || d.level === 0 || !d.liquidPresent) &&
+      d => d.status !== 'offline' &&
+           d.status !== 'sensor_error' &&
+           d.sensorStatus === 'LIQUID_NOT_DETECTED' &&
            !acknowledgedDeviceIds.has(d.id)
     );
     return hasUnackAlert || hasEmptyBed;
@@ -253,6 +262,14 @@ export function IVProvider({ children }) {
     }
   }, [unacknowledgedCritical, isMuted, notificationsConfig.sound]);
 
+  // Real-time Firebase connection monitor (.info/connected)
+  useEffect(() => {
+    const unsubscribeConn = listenToFirebaseConnection((connected) => {
+      setFirebaseConnected(connected);
+    });
+    return () => unsubscribeConn();
+  }, []);
+
   // Firebase Realtime Database Listener integration: Single Source of Truth
   useEffect(() => {
     let unsubscribeDevices = () => {};
@@ -265,58 +282,108 @@ export function IVProvider({ children }) {
             setFirebaseConnected(true);
             setDevices(prevDevices => {
               const deviceIds = Object.keys(data);
+              const now = Date.now();
               return deviceIds.map(id => {
                 const fbDev = data[id] || {};
                 const existing = prevDevices.find(d => d.id === id);
 
-                const liquidPresent = fbDev.liquidPresent !== undefined 
-                  ? Boolean(fbDev.liquidPresent) 
-                  : (fbDev.level !== undefined ? (Number(fbDev.level) > 0) : true);
+                // Resolve 3-state sensor status strictly from the 6 Firebase keys (status, level)
+                let sensorStatus = 'SENSOR_ERROR';
+                if (fbDev.status === 'sensor_error') {
+                  sensorStatus = 'SENSOR_ERROR';
+                } else if (fbDev.status === 'empty' || (fbDev.level !== undefined && Number(fbDev.level) === 0)) {
+                  sensorStatus = 'LIQUID_NOT_DETECTED';
+                } else if (
+                  fbDev.status === 'normal' ||
+                  fbDev.status === 'low' ||
+                  (fbDev.level !== undefined && Number(fbDev.level) > 0)
+                ) {
+                  sensorStatus = 'LIQUID_DETECTED';
+                }
 
-                const battery = typeof fbDev.battery === 'number' ? fbDev.battery : 0;
-                const fbLastSeen = fbDev.lastSeen ?? fbDev.lastseen ?? fbDev.last_seen;
-                
-                // Strictly use details stored in Firebase RTDB as single source of truth
-                const hasTelemetry = fbDev.battery !== undefined || fbDev.level !== undefined || fbDev.status !== undefined;
-                const isHardware = Boolean(fbDev.wifiDbm !== undefined || fbDev.lastSeen || id === 'IV-DEVICE-001');
+                const liquidPresent = sensorStatus === 'LIQUID_DETECTED';
+                const battery = typeof fbDev.battery === 'number' ? Math.max(0, Math.min(100, fbDev.battery)) : 0;
+                const fbLastSeen = fbDev.lastSeen;
 
-                // Read status & flowStatus directly from Firebase - OFFLINE by default!
+                const isHardware = Boolean(fbDev.lastSeen || id === 'IV-DEVICE-001');
+
+                // Timestamp handling - OFFLINE by default unless active within 20 seconds
                 let effectiveLastSeen = existing?.lastSeen || 0;
+                let receivedNewHeartbeat = false;
                 if (fbLastSeen !== undefined && fbLastSeen !== null) {
                   const numLastSeen = Number(fbLastSeen);
                   if (!isNaN(numLastSeen) && numLastSeen > 0) {
                     if (numLastSeen > 100000000000) {
                       effectiveLastSeen = numLastSeen;
+                      receivedNewHeartbeat = !existing || existing.rawFbLastSeen !== fbLastSeen;
                     } else if (numLastSeen > 1000000000) {
                       effectiveLastSeen = numLastSeen * 1000;
+                      receivedNewHeartbeat = !existing || existing.rawFbLastSeen !== fbLastSeen;
                     } else {
                       // ESP8266 relative uptime in millis()
                       if (existing && existing.rawFbLastSeen !== fbLastSeen) {
-                        effectiveLastSeen = Date.now();
+                        effectiveLastSeen = now;
+                        receivedNewHeartbeat = true;
                       }
                     }
                   }
                 }
 
-                // Device is recently active only if a heartbeat was received within the last 20 seconds
-                const isRecentlyActive = effectiveLastSeen > 0 && (Date.now() - effectiveLastSeen) <= 20000;
+                const isExplicitOffline = fbDev.status === 'offline' || fbDev.flowStatus === 'offline';
+                const isRecentlyActive = !isExplicitOffline && effectiveLastSeen > 0 && (now - effectiveLastSeen) <= 20000;
 
-                // OFFLINE by default unless actively transmitting or explicitly set in Firebase with recent heartbeat
+                // Track Reconnected transition state for 10 seconds
+                const wasOffline = Boolean(
+                  existing && (existing.status === 'offline' || existing.connectivityStatus === 'Offline' || existing.connectivityStatus === 'Device Offline')
+                );
+                let reconnectedAt = existing?.reconnectedAt || null;
+                if (isRecentlyActive && wasOffline && receivedNewHeartbeat) {
+                  reconnectedAt = now;
+                } else if (!isRecentlyActive || (reconnectedAt && now - reconnectedAt > 10000)) {
+                  reconnectedAt = null;
+                }
+
+                const hadEverConnected = Boolean(existing?.hadEverConnected || isRecentlyActive || effectiveLastSeen > 0);
+
+                // Separate Device Connectivity Status (derived strictly from lastSeen, status, flowStatus)
+                let connectivityStatus = 'Offline';
+                if (isRecentlyActive) {
+                  connectivityStatus = reconnectedAt ? 'Reconnected' : 'Online';
+                } else if (hadEverConnected) {
+                  connectivityStatus = 'Device Offline';
+                } else {
+                  connectivityStatus = 'Offline';
+                }
+
+                // Separate Cloud Sync Status (from .info/connected)
+                const cloudSyncStatus = firebaseConnected ? 'Online' : 'Cloud Sync Error';
+
+                // Separate Overall Health Status (never misclassify offline or sensor_error as empty!)
                 let resolvedStatus = 'offline';
                 let resolvedFlowStatus = 'offline';
 
-                if (fbDev.status === 'offline') {
+                if (!isRecentlyActive) {
                   resolvedStatus = 'offline';
                   resolvedFlowStatus = 'offline';
-                } else if (isRecentlyActive && fbDev.status && fbDev.status !== 'offline') {
-                  resolvedStatus = fbDev.status;
+                } else if (sensorStatus === 'SENSOR_ERROR') {
+                  resolvedStatus = 'sensor_error';
                   resolvedFlowStatus = fbDev.flowStatus || (fbDev.servoCommand === 'CLAMP' ? 'clamped' : 'open');
-                } else if (isRecentlyActive) {
-                  resolvedStatus = liquidPresent ? (battery < 20 ? 'low' : 'normal') : 'empty';
+                } else if (sensorStatus === 'LIQUID_NOT_DETECTED') {
+                  resolvedStatus = 'empty';
                   resolvedFlowStatus = fbDev.flowStatus || (fbDev.servoCommand === 'CLAMP' ? 'clamped' : 'open');
                 } else {
-                  resolvedStatus = 'offline';
-                  resolvedFlowStatus = 'offline';
+                  resolvedStatus = battery < 20 ? 'low' : 'normal';
+                  resolvedFlowStatus = fbDev.flowStatus || (fbDev.servoCommand === 'CLAMP' ? 'clamped' : 'open');
+                }
+
+                // Clear local ack if liquid returned so future empty cycles alert properly
+                if (isRecentlyActive && sensorStatus === 'LIQUID_DETECTED' && existing?.sensorStatus === 'LIQUID_NOT_DETECTED') {
+                  setAcknowledgedDeviceIds(prev => {
+                    if (!prev.has(id)) return prev;
+                    const next = new Set(prev);
+                    next.delete(id);
+                    return next;
+                  });
                 }
 
                 // Periodically snapshot live telemetry into SQLite telemetry_history table
@@ -345,19 +412,26 @@ export function IVProvider({ children }) {
                   id,
                   isHardware,
                   rawFbLastSeen: fbLastSeen,
+                  hadEverConnected,
+                  reconnectedAt,
+                  sensorStatus,
+                  sensorVoltageState: sensorStatus === 'LIQUID_DETECTED' ? 'ACTIVE' : (sensorStatus === 'LIQUID_NOT_DETECTED' ? 'LOW_0V' : 'PENDING'),
+                  connectivityStatus,
+                  cloudSyncStatus,
                   level: typeof fbDev.level === 'number' ? fbDev.level : (liquidPresent ? 100 : 0),
                   battery,
                   status: resolvedStatus,
                   flowStatus: resolvedFlowStatus,
-                  servoAngle: fbDev.servoAngle || (resolvedFlowStatus === 'clamped' || fbDev.servoCommand === 'CLAMP' ? 90 : 120),
+                  servoAngle: resolvedFlowStatus === 'clamped' || fbDev.servoCommand === 'CLAMP' ? 90 : 120,
                   servoCommand: fbDev.servoCommand || (resolvedFlowStatus === 'clamped' ? 'CLAMP' : 'OPEN'),
                   liquidPresent,
                   lastSeen: effectiveLastSeen,
+                  lastUpdated: effectiveLastSeen,
                   room,
                   bed,
                   ward,
-                  signal: fbDev.signal || 4,
-                  wifiDbm: fbDev.wifiDbm || -65,
+                  signal: 4,
+                  wifiDbm: -65,
                   attending_doctor: doctor,
                   assignedNurse,
                   assignedNurseName,
@@ -380,9 +454,9 @@ export function IVProvider({ children }) {
                   hardware: meta.hardware || {
                     stepUp: defaultHw.step_up || "MT3608 5.0V Active",
                     charger: defaultHw.charger || "TP4056 Normal",
-                    sensor: defaultHw.sensor || "XKC-Y25 Non-contact Liquid Sensor",
-                    servo: defaultHw.servo || "SG90 Micro Servo (90° / 120°)",
-                    mcu: defaultHw.mcu || "ESP8266 NodeMCU v3"
+                    sensor: defaultHw.sensor || "Non-contact Liquid Sensor (7.5V)",
+                    servo: defaultHw.servo || "Actuator (Stepper Pending Verification)",
+                    mcu: defaultHw.mcu || "ESP8266 NodeMCU ESP-12E"
                   }
                 };
               });
@@ -473,19 +547,31 @@ export function IVProvider({ children }) {
     }));
   }, [sqliteMetadata]);
 
-  // Periodic heartbeat checker: mark devices as OFFLINE if lastSeen does not update for > 20 seconds
+  // Periodic heartbeat checker: mark devices as Device Offline if lastSeen does not update for > 20s,
+  // and settle temporary "Reconnected" state back to "Online" after 10s.
   useEffect(() => {
     const interval = setInterval(() => {
+      const now = Date.now();
       setDevices(prev => prev.map(d => {
         if (d.status === 'offline') return d;
 
         const lastSeenTime = d.lastSeen || 0;
-        const diffSecs = (Date.now() - lastSeenTime) / 1000;
+        const diffSecs = (now - lastSeenTime) / 1000;
         if (diffSecs > 20) {
           return { 
             ...d, 
             status: 'offline',
-            flowStatus: 'offline'
+            flowStatus: 'offline',
+            connectivityStatus: d.hadEverConnected ? 'Device Offline' : 'Offline',
+            reconnectedAt: null
+          };
+        }
+
+        if (d.connectivityStatus === 'Reconnected' && d.reconnectedAt && (now - d.reconnectedAt > 10000)) {
+          return {
+            ...d,
+            connectivityStatus: 'Online',
+            reconnectedAt: null
           };
         }
         return d;
@@ -516,6 +602,23 @@ export function IVProvider({ children }) {
     setAlerts(prev => prev.map(a => a.id === alertId ? { ...a, acknowledged: true } : a));
     await updateFirebaseAlert(alertId, { acknowledged: true });
     addToast('Alarm Acknowledged', 'Alert has been silenced and marked resolved.', 'info');
+  };
+
+  const acknowledgeDeviceAlarm = async (deviceId) => {
+    if (!deviceId) return;
+    setAcknowledgedDeviceIds(prev => new Set([...prev, deviceId]));
+    const matching = allAlerts.filter(a => a.deviceId === deviceId && !a.acknowledged);
+    if (isDemoMode) {
+      setDemoAlerts(prev => prev.map(a => a.deviceId === deviceId ? { ...a, acknowledged: true } : a));
+    }
+    setAlerts(prev => prev.map(a => a.deviceId === deviceId ? { ...a, acknowledged: true } : a));
+    for (const a of matching) {
+      if (!a.isDemo) {
+        await updateFirebaseAlert(a.id, { acknowledged: true });
+      }
+    }
+    soundService.stopAlarm();
+    addToast('Alarm Acknowledged', `Bedside & dashboard alarm for ${deviceId} silenced.`, 'info');
   };
 
   const acknowledgeAllAlerts = async () => {
@@ -593,12 +696,17 @@ export function IVProvider({ children }) {
   const addDevice = async (deviceData) => {
     const newDevice = {
       id: deviceData.id || `IV-DEVICE-00${devices.length + 1}`,
-      level: 100,
+      level: 0,
       battery: 100,
       status: 'offline',
       flowStatus: 'offline',
-      liquidPresent: true,
+      sensorStatus: 'SENSOR_ERROR',
+      sensorVoltageState: 'INTERFACE_PENDING',
+      connectivityStatus: 'Offline',
+      cloudSyncStatus: firebaseConnected ? 'Online' : 'Cloud Sync Error',
+      liquidPresent: false,
       lastSeen: 0,
+      lastUpdated: 0,
       room: deviceData.room || '301',
       bed: deviceData.bed || '01',
       ward: deviceData.ward || 'General Medical',
@@ -654,14 +762,12 @@ export function IVProvider({ children }) {
 
     setDevices(prev => [newDevice, ...prev]);
 
-    // Push ONLY the 8 essential IoT variables to Firebase RTDB (offline by default until hardware connects)
+    // Push ONLY the 6 Firebase keys (battery, flowStatus, lastSeen, level, servoCommand, status)
     await pushDeviceUpdate(newDevice.id, {
       battery: newDevice.battery,
       flowStatus: 'offline',
       lastSeen: 0,
       level: newDevice.level,
-      liquidPresent: false,
-      servoAngle: 120,
       servoCommand: 'OPEN',
       status: 'offline'
     });
@@ -811,39 +917,74 @@ export function IVProvider({ children }) {
     addToast('Patient Transferred', `Transferred patient from ${fromDeviceId} to ${toDeviceId} via SQLite.`, 'success');
   };
 
-  // Live Hardware Simulation (simulates ESP8266 events like liquid empty, battery drop, clamp latch)
-  const simulateHardwareTelemetry = async (deviceId, { liquidPresent, battery, servoClamped }) => {
+  // Live Hardware Simulation (simulates ESP8266 events: Liquid Detected, Liquid Not Detected, Sensor Error, Offline)
+  const simulateHardwareTelemetry = async (deviceId, { liquidPresent, battery, servoClamped, sensorError = false, simulateOffline = false }) => {
     const dev = devices.find(d => d.id === deviceId);
     if (!dev) return;
 
-    const level = liquidPresent ? 100 : 0;
     const finalBattery = typeof battery === 'number' ? battery : dev.battery;
-    let computedStatus = liquidPresent ? (finalBattery < 20 ? 'low' : 'normal') : 'empty';
-    const isClamped = servoClamped || !liquidPresent;
+
+    if (simulateOffline) {
+      setDevices(prev => prev.map(d => d.id === deviceId ? {
+        ...d,
+        status: 'offline',
+        flowStatus: 'offline',
+        connectivityStatus: 'Offline',
+        lastSeen: 0,
+        lastUpdated: 0
+      } : d));
+
+      await pushDeviceUpdate(deviceId, {
+        battery: finalBattery,
+        flowStatus: 'offline',
+        lastSeen: 0,
+        level: dev.level,
+        servoCommand: dev.servoCommand || 'OPEN',
+        status: 'offline'
+      });
+      return;
+    }
+
+    const sensorStatus = sensorError
+      ? 'SENSOR_ERROR'
+      : (liquidPresent ? 'LIQUID_DETECTED' : 'LIQUID_NOT_DETECTED');
+    const level = sensorError ? 0 : (liquidPresent ? 100 : 0);
+    const computedStatus = sensorError
+      ? 'sensor_error'
+      : (liquidPresent ? (finalBattery < 20 ? 'low' : 'normal') : 'empty');
+    const isClamped = !sensorError && (servoClamped || !liquidPresent);
     const flowStatus = isClamped ? 'clamped' : 'open';
+    const now = Date.now();
 
     setDevices(prev => prev.map(d => {
       if (d.id === deviceId) {
+        const wasOffline = d.status === 'offline';
         return {
           ...d,
           level,
           battery: finalBattery,
           status: computedStatus,
-          liquidPresent,
+          sensorStatus,
+          sensorVoltageState: sensorError ? 'INTERFACE_PENDING' : (liquidPresent ? 'ACTIVE' : 'LOW_0V'),
+          connectivityStatus: wasOffline ? 'Reconnected' : 'Online',
+          reconnectedAt: wasOffline ? now : d.reconnectedAt,
+          cloudSyncStatus: firebaseConnected ? 'Online' : 'Cloud Sync Error',
+          liquidPresent: Boolean(liquidPresent && !sensorError),
           flowStatus,
           servoAngle: isClamped ? 90 : 120,
-          lastSeen: Date.now()
+          lastSeen: now,
+          lastUpdated: now
         };
       }
       return d;
     }));
 
-    // Create alert if liquid became empty
-    if (!liquidPresent) {
+    // Create alert ONLY when transitioning into confirmed LIQUID_NOT_DETECTED (prevent duplicate alerts)
+    if (!sensorError && !liquidPresent && dev.sensorStatus !== 'LIQUID_NOT_DETECTED') {
       const assignedNurse = dev.patient?.assignedNurse || dev.assignedNurse;
       const assignedNurseName = dev.patient?.assignedNurseName || dev.assignedNurseName;
       const newAlert = {
-        id: `alert-${Date.now()}`,
+        id: `alert-${now}`,
         deviceId,
         assignedNurse,
         assignedNurseName,
@@ -852,11 +993,11 @@ export function IVProvider({ children }) {
         bed: dev.bed,
         type: 'empty',
         severity: 'critical',
-        title: `LINE EMPTY: ${deviceId}`,
-        message: `No liquid available! Drip empty alert triggered in Room ${dev.room}, Bed ${dev.bed}. Check immediately.`,
+        title: `LIQUID NOT DETECTED: ${deviceId}`,
+        message: `No liquid detected at sensor! Alert triggered in Room ${dev.room}, Bed ${dev.bed}. Check immediately.`,
         level: 0,
         battery: finalBattery,
-        timestamp: Date.now(),
+        timestamp: now,
         acknowledged: false
       };
 
@@ -872,10 +1013,10 @@ export function IVProvider({ children }) {
       );
 
       if (isAssignedToThisNurse) {
-        addToast('CRITICAL: IV Bag EMPTY!', `${deviceId} in Room ${dev.room} has run dry!`, 'critical');
-        triggerBrowserNotification(`CRITICAL: ${deviceId} IV Line Empty`, `Room ${dev.room}, Bed ${dev.bed}`);
+        addToast('CRITICAL: Liquid Not Detected!', `${deviceId} in Room ${dev.room} requires attention!`, 'critical');
+        triggerBrowserNotification(`CRITICAL: ${deviceId} Liquid Not Detected`, `Room ${dev.room}, Bed ${dev.bed}`);
       }
-      
+
       // Push to Firebase RTDB path matching ESP8266 firmware
       await pushAlert({
         type: "empty",
@@ -887,16 +1028,14 @@ export function IVProvider({ children }) {
       });
     }
 
-    // Push device telemetry update to Firebase (strictly essential 8 variables matching hardware & RTDB)
+    // Push ONLY the 6 Firebase keys (battery, flowStatus, lastSeen, level, servoCommand, status)
     await pushDeviceUpdate(deviceId, {
-      level,
       battery: finalBattery,
-      status: computedStatus,
       flowStatus,
-      liquidPresent,
-      servoAngle: isClamped ? 90 : 120,
+      lastSeen: now,
+      level,
       servoCommand: servoClamped ? 'CLAMP' : 'OPEN',
-      lastSeen: Date.now()
+      status: computedStatus
     });
   };
 
@@ -905,9 +1044,9 @@ export function IVProvider({ children }) {
     const exportPayload = {
       exportTime: new Date().toISOString(),
       hospital: "St. Jude Memorial Hospital - IV Monitoring System",
-      totalDevices: devices.length,
-      devices,
-      alerts
+      totalDevices: visibleDevices.length,
+      devices: visibleDevices,
+      alerts: visibleAlerts
     };
 
     if (format === 'json') {
@@ -920,18 +1059,19 @@ export function IVProvider({ children }) {
       URL.revokeObjectURL(url);
     } else {
       // CSV format
-      const headers = ['Device ID', 'Room', 'Bed', 'Patient Name', 'Fluid Type', 'Battery %', 'Liquid Present', 'Flow Status', 'Status', 'Last Seen'];
-      const rows = devices.map(d => [
+      const headers = ['Device ID', 'Room', 'Bed', 'Patient Name', 'Fluid Type', 'Battery %', 'Sensor Status', 'Connectivity', 'Flow Status', 'Status', 'Last Seen'];
+      const rows = visibleDevices.map(d => [
         d.id,
         d.room,
         d.bed,
         `"${d.patient?.name || ''}"`,
         `"${d.patient?.fluidType || ''}"`,
         d.battery,
-        d.liquidPresent ? 'YES' : 'NO',
+        d.sensorStatus || 'UNKNOWN',
+        d.connectivityStatus || 'Offline',
         d.flowStatus,
         d.status,
-        new Date(d.lastSeen).toLocaleTimeString()
+        d.lastSeen ? new Date(d.lastSeen).toLocaleTimeString() : 'Never'
       ]);
       const csvContent = [headers.join(','), ...rows.map(r => r.join(','))].join('\n');
       const blob = new Blob([csvContent], { type: 'text/csv' });
@@ -949,9 +1089,10 @@ export function IVProvider({ children }) {
   // Computed summary counts (filtered to visible devices for nurses)
   const stats = useMemo(() => {
     const total = visibleDevices.length;
-    let normal = 0, low = 0, empty = 0, offline = 0, clamped = 0;
+    let normal = 0, low = 0, empty = 0, offline = 0, clamped = 0, sensorError = 0;
     visibleDevices.forEach(d => {
       if (d.status === 'offline') offline++;
+      else if (d.status === 'sensor_error') sensorError++;
       else if (d.status === 'empty') empty++;
       else if (d.status === 'low') low++;
       else normal++;
@@ -959,7 +1100,7 @@ export function IVProvider({ children }) {
       if (d.flowStatus === 'clamped') clamped++;
     });
     const unreadAlerts = visibleAlerts.filter(a => !a.acknowledged).length;
-    return { total, normal, low, empty, offline, clamped, unreadAlerts };
+    return { total, normal, low, empty, offline, clamped, sensorError, unreadAlerts };
   }, [visibleDevices, visibleAlerts]);
 
   // Selected device object
@@ -1038,6 +1179,7 @@ export function IVProvider({ children }) {
       exitDemoMode,
       // actions
       acknowledgeAlert,
+      acknowledgeDeviceAlarm,
       acknowledgeAllAlerts,
       clearAllAlerts,
       toggleClamp,

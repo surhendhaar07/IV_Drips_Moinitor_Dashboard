@@ -125,7 +125,7 @@ export default function Sidebar({ mobileOpen, onCloseMobile }) {
                 <span className="status-text">Firebase RTDB</span>
               </div>
               <span className={`status-pill ${firebaseConnected ? 'online' : 'reconnecting'}`}>
-                {firebaseConnected ? 'Connected' : 'Offline'}
+                {firebaseConnected ? 'Connected' : 'Cloud Sync Error'}
               </span>
             </div>
             <div className="status-row" style={{ marginTop: '8px' }}>

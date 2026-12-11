@@ -226,12 +226,12 @@ export default function SettingsView() {
             </div>
 
             <div className="form-group">
-              <label className="form-label">API Key</label>
+              <label className="form-label">API Key Status</label>
               <input 
-                type="password" 
+                type="text" 
                 readOnly
                 className="form-input mono text-muted"
-                value="AIzaSyB9dzuwu5hOC2taDzYZlNKKOmaOJGQkWFY"
+                value={import.meta.env.VITE_FIREBASE_API_KEY ? 'Configured via .env (hidden)' : 'Missing in .env'}
               />
             </div>
 
@@ -241,12 +241,12 @@ export default function SettingsView() {
                 <span>Firmware Hardware Stack Reference</span>
               </div>
               <ul className="spec-bullets mono">
-                <li>Microcontroller: ESP8266 NodeMCU v3</li>
-                <li>Sensor: XKC-Y25 Non-contact Optical Liquid Sensor (Pin D5)</li>
-                <li>Actuator: SG90 Micro Servo (Pin D4: 90° Clamped / 120° Open)</li>
-                <li>Audio: Active 5V Buzzer (Pin D6: Ticker Interrupt 200ms pulse / 250ms constant gap)</li>
+                <li>Microcontroller: NodeMCU ESP8266 (ESP-12E, CP2102, 3.3V logic)</li>
+                <li>Sensor: Non-contact Liquid Level Sensor at 7.5V (Pin D5 interface verification pending)</li>
+                <li>Actuator: Stepper Motor (pin assignment pending verification)</li>
+                <li>Audio: Active 5V Buzzer (Pin D6: Ticker Interrupt 200ms pulse / 250ms gap, works offline)</li>
                 <li>Display: SSD1306 0.96" I2C OLED (SDA D1 / SCL D2)</li>
-                <li>Power: 18650 Li-ion + TP4056 Charger + MT3608 Step-up to 5V</li>
+                <li>Power: 2S LiPo (7.4V–8.4V) + 2S BMS + MP1584EN (5V) + XL6009 (7.5V)</li>
               </ul>
             </div>
           </div>

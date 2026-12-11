@@ -1,11 +1,11 @@
 import React, { useState } from 'react';
-import { 
-  FileText, 
-  Download, 
-  Printer, 
-  Calendar, 
-  Sparkles, 
-  CheckCircle, 
+import {
+  FileText,
+  Download,
+  Printer,
+  Calendar,
+  Sparkles,
+  CheckCircle,
   AlertTriangle,
   BatteryMedium,
   Users,
@@ -14,7 +14,8 @@ import {
 import { useIV } from '../context/IVContext';
 
 export default function ReportsView() {
-  const { devices, alerts, exportData, addToast } = useIV();
+  const { visibleDevices, devices, alerts, exportData, addToast } = useIV();
+  const activeDevices = visibleDevices || devices;
   const [activeReportTab, setActiveReportTab] = useState('daily');
 
   const reportCategories = [
@@ -62,8 +63,8 @@ export default function ReportsView() {
           <h3 className="column-title">Available Automated Reports</h3>
           <div className="reports-cards-container">
             {reportCategories.map(cat => (
-              <div 
-                key={cat.id} 
+              <div
+                key={cat.id}
                 className={`report-download-card ${activeReportTab === cat.id ? 'active' : ''}`}
                 onClick={() => setActiveReportTab(cat.id)}
               >
@@ -78,15 +79,15 @@ export default function ReportsView() {
                   <span className="report-card-sub">{cat.subtitle}</span>
                 </div>
                 <div className="report-action-icons" onClick={(e) => e.stopPropagation()}>
-                  <button 
-                    className="btn-icon" 
+                  <button
+                    className="btn-icon"
                     title={`Download ${cat.title}`}
                     onClick={() => handleDownload(cat.title)}
                   >
                     <Download size={16} />
                   </button>
-                  <button 
-                    className="btn-icon" 
+                  <button
+                    className="btn-icon"
                     title={`Print ${cat.title}`}
                     onClick={handlePrint}
                   >
@@ -143,25 +144,25 @@ export default function ReportsView() {
             {/* Ward Summary Metrics */}
             <div className="doc-stats-bar">
               <div className="doc-stat-unit">
-                <span className="unit-label">Active IV Units</span>
-                <span className="unit-val mono bold">{devices.length}</span>
+                <span className="unit-label">Monitored IV Units</span>
+                <span className="unit-val mono bold">{activeDevices.length}</span>
               </div>
               <div className="doc-stat-unit">
-                <span className="unit-label">Normal Infusions</span>
+                <span className="unit-label">Liquid Detected</span>
                 <span className="unit-val mono bold text-success">
-                  {devices.filter(d => d.status === 'normal').length}
+                  {activeDevices.filter(d => d.status === 'normal' || d.status === 'low').length}
                 </span>
               </div>
               <div className="doc-stat-unit">
-                <span className="unit-label">Line Empty Alerts</span>
+                <span className="unit-label">Liquid Not Detected</span>
                 <span className="unit-val mono bold text-danger">
-                  {devices.filter(d => d.status === 'empty').length}
+                  {activeDevices.filter(d => d.status === 'empty').length}
                 </span>
               </div>
               <div className="doc-stat-unit">
-                <span className="unit-label">Servo Clamp Latches</span>
+                <span className="unit-label">Offline / Sensor Error</span>
                 <span className="unit-val mono bold text-clamped">
-                  {devices.filter(d => d.flowStatus === 'clamped').length}
+                  {activeDevices.filter(d => d.status === 'offline' || d.status === 'sensor_error').length}
                 </span>
               </div>
             </div>
@@ -181,7 +182,7 @@ export default function ReportsView() {
                 </tr>
               </thead>
               <tbody>
-                {devices.map(d => (
+                {activeDevices.map(d => (
                   <tr key={d.id}>
                     <td className="mono bold">{d.id}</td>
                     <td>{d.patient?.name || 'Unassigned'}</td>
@@ -191,7 +192,7 @@ export default function ReportsView() {
                     <td className="mono">{d.flowStatus.toUpperCase()}</td>
                     <td>
                       <span className={`badge ${d.status === 'empty' ? 'badge-empty' : 'badge-normal'}`}>
-                        {d.status.toUpperCase()}
+                        {d.status === 'sensor_error' ? 'SENSOR ERROR' : d.status.toUpperCase()}
                       </span>
                     </td>
                   </tr>

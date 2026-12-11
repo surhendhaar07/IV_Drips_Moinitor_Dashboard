@@ -205,15 +205,15 @@ All hardware component datasheets and manufacturer specifications are archived i
 
 The physical node runs the firmware located at [`esp8266/IV_Drips_Monitor_ESP8266.ino`](./esp8266/IV_Drips_Monitor_ESP8266.ino).
 
-| Component | ESP8266 Pin | Pin Type | Function |
+| Component | ESP8266 Pin | Pin Type | Function / Status |
 | :--- | :--- | :--- | :--- |
-| **XKC-Y26-V Sensor** | `D5` (GPIO 14) | Digital Input | `HIGH`: Saline present<br>`LOW`: Fluid empty / Air chamber detected |
-| **Active 5V Buzzer** | `D6` (GPIO 12) | Digital Output | Pulses at 250ms cadence during empty alarm state |
-| **SG90 Servo Valve** | `D4` (GPIO 2) | PWM Output | `120°`: Flow OPEN (normal infusion)<br>`90°`: Flow CLAMPED (safety latch) |
-| **SSD1306 OLED** | `D1` (SDA), `D2` (SCL) | I2C (0x3C) | Real-time battery %, fluid status, countdown timer, valve state |
-| **TP4056 Battery Line**| `A0` (ADC0) | Analog Input | Voltage divider reading mapped to 0–100% capacity |
-| **MT3608 Step-Up** | `VIN` / `5V` | Power Rail | Boosts 3.7V LiPo to 5.0V rail for Servo, Buzzer, and Sensor |
-| **2-Way Switch** | Power rail | Hardware Switch | Power ON / OFF control for bedside energy conservation |
+| **Non-Contact Liquid Sensor (7.5V via XL6009)** | `D5` (GPIO 14) | Digital Input | **Interface Pending Verification**: `7.2V` (liquid) / `0V` (empty). Proposed `33kΩ/10kΩ` divider yields `1.67V` (below reliable ESP8266 HIGH). Guarded by `SENSOR_INTERFACE_VERIFIED false`. |
+| **Active 5V Buzzer** | `D6` (GPIO 12) | Digital Output | Hardware timer (`Ticker`) pulses 200ms ON / 250ms OFF independently of Wi-Fi |
+| **Actuator (Stepper Motor)** | *Pending* | Digital / Driver | Upgraded from previous SG90 servo (`D4`). Stepper pins marked **PENDING** until hardware wiring is verified (`ACTUATOR_CONFIG_VERIFIED false`). |
+| **SSD1306 OLED** | `D1` (SDA), `D2` (SCL) | I2C (0x3C) | Real-time battery %, connectivity, sensor status, and actuator state |
+| **2S LiPo Pack (7.4V–8.4V) + 2S BMS**| `A0` (ADC0) | Analog Input | Requires verified external divider scaling `8.4V` to `<= 3.2V` at `A0` |
+| **MP1584EN Buck (5V) + Caps** | `VIN` / `GND` | Power Rail | Regulated 5V to NodeMCU VIN (with parallel `10µF 25V` electrolytic + `100nF` ceramic caps) |
+| **XL6009 Boost (7.5V)** | Sensor Supply | Power Rail | Supplies regulated 7.5V to the non-contact liquid level sensor |
 
 ---
 
@@ -227,7 +227,7 @@ The physical node runs the firmware located at [`esp8266/IV_Drips_Monitor_ESP826
 
 ### Efficiency Highlights:
 - **Eliminates Repetitive Checking**: Frees nursing staff from having to pace wards solely to glance at drip levels.
-- **15-Second Heartbeat Liveness**: Detects network dropouts or hardware failure within 15 seconds, setting the device badge to `Offline` if communication stops.
+- **20-Second Heartbeat Liveness & Offline Standalone Operation**: Local sensing and buzzer alerting run independently of Wi-Fi/Firebase; dashboard transitions stale devices to `Device Offline` after 20s without misclassifying them as empty IV bags.
 - **Alert Throttling**: The firmware limits repeat cloud alert events to once every 60 seconds, preventing database congestion while maintaining continuous audio-visual alerting.
 
 ---
@@ -331,32 +331,28 @@ The platform provides role-based clinical access with individualized authenticat
 
 ## 📡 Firebase Realtime Database Schema
 
-The Firebase Realtime Database stores strictly the **8 live IoT telemetry & control variables** synchronized between the physical ESP8266 node and the Web Dashboard. All clinical, patient, and staff records are intentionally kept in the client-side SQLite database.
+The Firebase Realtime Database stores **strictly the 6 essential IoT telemetry & control variables** synchronized between the physical ESP8266 node and the Web Dashboard. All clinical, patient, and staff records are intentionally kept in the client-side SQLite database.
 
 ### 1. Device Telemetry & Control (`/devices/{deviceId}`)
 ```json
 {
-  "battery": 0,
-  "flowStatus": "clamped",
-  "lastSeen": 160049,
-  "level": 0,
-  "liquidPresent": false,
-  "servoAngle": 90,
+  "battery": 94,
+  "flowStatus": "offline",
+  "lastSeen": 0,
+  "level": 100,
   "servoCommand": "OPEN",
-  "status": "low"
+  "status": "offline"
 }
 ```
 
 | Key | Type | Description | Values / Examples |
 | :--- | :--- | :--- | :--- |
-| `battery` | `number` | Battery percentage mapped from analog pin A0 via voltage divider | `0` – `100` (%) |
+| `battery` | `number` | 2S battery percentage from ADC pin A0 | `0` – `100` (%) |
 | `flowStatus` | `string` | Fluid flow physical state | `"open"`, `"clamped"`, `"offline"` |
-| `lastSeen` | `number` | Hardware uptime heartbeat in milliseconds / timestamp | e.g. `160049` (`millis()`) |
-| `level` | `number` | Saline fluid level indicator | `100` (fluid present), `0` (empty) |
-| `liquidPresent` | `boolean` | Digital reading from XKC-Y26-V non-contact sensor | `true` (liquid detected), `false` (air/dry) |
-| `servoAngle` | `number` | Current physical angle of the SG90 micro-servo valve | `120` (open / normal flow), `90` (clamped) |
-| `servoCommand` | `string` | Two-way remote control command issued from Dashboard | `"OPEN"` (normal flow), `"CLAMP"` (emergency clamp) |
-| `status` | `string` | Overall operational and health status | `"normal"`, `"low"`, `"empty"`, `"offline"` |
+| `lastSeen` | `number` | ESP8266 uptime heartbeat (`millis()`) or `0` | e.g. `160049` |
+| `level` | `number` | Saline fluid level indicator | `100` (detected), `0` (not detected / error) |
+| `servoCommand` | `string` | Two-way remote control command from Dashboard | `"OPEN"`, `"CLAMP"` |
+| `status` | `string` | Overall operational status | `"normal"`, `"low"`, `"empty"`, `"sensor_error"`, `"offline"` |
 
 > 🔒 **Clinical Data Architecture Note**: Patient records (name, age, diagnosis, medication, volume), room/bed assignments, attending doctors, and duty nurses are **not** stored in Firebase RTDB. Instead, they are stored securely in the browser's client-side **SQLite Database** (`sqliteService.js`), keeping Firebase Realtime Database lightweight, fast, and strictly dedicated to real-time IoT hardware telemetry.
 

@@ -1,12 +1,12 @@
 import React from 'react';
-import { 
-  Sparkles, 
-  TrendingUp, 
-  ShieldCheck, 
-  AlertCircle, 
-  Droplet, 
-  Clock, 
-  Activity, 
+import {
+  Sparkles,
+  TrendingUp,
+  ShieldCheck,
+  AlertCircle,
+  Droplet,
+  Clock,
+  Activity,
   BatteryMedium,
   CheckCircle2,
   FileCheck
@@ -84,8 +84,10 @@ export default function VitalsAnalyticsView() {
         </div>
 
         <div className="forecast-cards-grid">
-          {devices.map(device => {
-            const isCrit = device.status === 'empty' || !device.liquidPresent;
+          {currentDevices.map(device => {
+            const isOffline = device.status === 'offline';
+            const isSensorErr = !isOffline && (device.status === 'sensor_error' || device.sensorStatus === 'SENSOR_ERROR');
+            const isCrit = !isOffline && !isSensorErr && (device.status === 'empty' || device.sensorStatus === 'LIQUID_NOT_DETECTED');
 
             return (
               <div key={device.id} className={`forecast-item-card ${isCrit ? 'crit' : ''}`}>
@@ -97,13 +99,26 @@ export default function VitalsAnalyticsView() {
                 <div className="forecast-solution text-primary">{device.patient?.fluidType}</div>
 
                 <div className="forecast-eta-block">
-                  <Droplet size={16} className={isCrit ? 'text-danger' : 'text-success'} />
+                  <Droplet size={16} className={isOffline || isSensorErr ? 'text-muted' : (isCrit ? 'text-danger' : 'text-success')} />
                   <div className="eta-texts">
-                    <span className="eta-main mono bold" style={{ color: isCrit ? 'var(--status-empty)' : 'var(--status-normal)' }}>
-                      {isCrit ? "NO FLUID DETECTED" : "FLUID PRESENT"}
+                    <span
+                      className="eta-main mono bold"
+                      style={{
+                        color: isOffline
+                          ? 'var(--text-muted)'
+                          : (isSensorErr ? '#d97706' : (isCrit ? 'var(--status-empty)' : 'var(--status-normal)'))
+                      }}
+                    >
+                      {isOffline
+                        ? "DEVICE OFFLINE"
+                        : (isSensorErr ? "SENSOR CONNECTION ERROR" : (isCrit ? "LIQUID NOT DETECTED" : "LIQUID DETECTED"))}
                     </span>
                     <span className="eta-sub mono">
-                      {isCrit ? "Air in tube • Servo latch engaged" : "Liquid present in drip chamber"}
+                      {isOffline
+                        ? "No recent heartbeat • Local monitoring independent"
+                        : (isSensorErr
+                          ? `Interface status: ${device.sensorVoltageState || 'PENDING'}`
+                          : (isCrit ? "No liquid at sensor • Immediate check required" : "Sensor detecting liquid at position"))}
                     </span>
                   </div>
                 </div>
@@ -111,9 +126,13 @@ export default function VitalsAnalyticsView() {
                 <div className="ai-recommendation-box">
                   <Sparkles size={13} className="text-primary" />
                   <span>
-                    {isCrit 
-                      ? "ACTION REQUIRED: Replace IV solution bag immediately and reset servo valve."
-                      : "Continuous liquid presence confirmed on XKC-Y25 non-contact sensor."}
+                    {isOffline
+                      ? "Device is currently offline. Do not treat offline state as an empty IV bag."
+                      : (isSensorErr
+                        ? "Verify sensor wiring and 3.3V interface before interpreting digital input."
+                        : (isCrit
+                          ? "ACTION REQUIRED: Liquid not detected. Replace IV solution bag immediately."
+                          : "Continuous liquid presence confirmed on non-contact sensor."))}
                   </span>
                 </div>
               </div>
